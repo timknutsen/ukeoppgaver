@@ -1,5 +1,5 @@
 // Enkel offline-cache. Bump CACHE ved endringer i appen.
-const CACHE = "ukeoppgaver-v14";
+const CACHE = "ukeoppgaver-v15";
 const ASSETS = [
   "./",
   "./index.html",
@@ -25,19 +25,25 @@ self.addEventListener("activate", e => {
   );
 });
 
-// Nettverk først, med cache som reserve: appen er da alltid fersk når
-// telefonen har dekning, og fungerer uansett når den ikke har det.
+// Lagret versjon først, oppdatering i bakgrunnen (stale-while-revalidate):
+// appen åpner med en gang selv på dårlig dekning, og en ny versjon tas i bruk
+// neste gang appen åpnes. Supabase-kall går utenom (annen origin).
 self.addEventListener("fetch", e => {
   const req = e.request;
   if(req.method !== "GET" || new URL(req.url).origin !== location.origin) return;
 
+  const fresh = fetch(req).then(res => {
+    if(res.ok){
+      const copy = res.clone();
+      caches.open(CACHE).then(c => c.put(req, copy)).catch(() => {});
+    }
+    return res;
+  });
+  e.waitUntil(fresh.then(() => {}, () => {}));
+
   e.respondWith(
-    fetch(req)
-      .then(res => {
-        const copy = res.clone();
-        caches.open(CACHE).then(c => c.put(req, copy)).catch(() => {});
-        return res;
-      })
-      .catch(() => caches.match(req).then(hit => hit || caches.match("./index.html")))
+    caches.match(req, { ignoreSearch: req.mode === "navigate" }).then(hit =>
+      hit || fresh.catch(() => caches.match("./index.html"))
+    )
   );
 });
