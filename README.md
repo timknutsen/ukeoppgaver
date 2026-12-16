@@ -35,6 +35,11 @@ Høyttaler-knappen nede til høyre skrur lyden av og på, og valget huskes i
   inneværende uke, så alt står på null igjen når en ny uke starter.
 - Fungerer offline etter første besøk (`sw.js`), og kan legges til på
   hjem-skjermen som en egen app-ikon (`manifest.webmanifest`).
+- Rask oppstart: familiemedlemmer, oppgaveplan og ukessats lagres lokalt
+  (`ukeoppgaver.cache.v1`), så appen tegnes med en gang og henter skyen i
+  bakgrunnen på én runde. Har planen endret seg, lastes appen på nytt én gang.
+- Ingen eksterne skript: Supabase nås med en liten innebygd `fetch`-klient mot
+  REST-API-et (`db` i `index.html`), ikke supabase-js fra CDN.
 
 ## Innlogging og admin (Supabase-oppsett)
 
@@ -164,5 +169,6 @@ python3 -m http.server 4321
 
 ## Etter endringer
 
-Bump `CACHE`-navnet i `sw.js` (f.eks. `ukeoppgaver-v2`), ellers kan telefoner
-med appen på hjem-skjermen bli liggende på gammel versjon en stund.
+Bump `CACHE`-navnet i `sw.js` (f.eks. `ukeoppgaver-v2`). Service workeren
+viser lagret versjon først og henter ny i bakgrunnen, så en ny versjon tas i
+bruk andre gang appen åpnes etter at den er lagt ut.

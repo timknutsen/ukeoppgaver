@@ -837,21 +837,71 @@
   </div>
 </nav>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script>
 // ---- Supabase-oppsett ----
 // Prosjekt-URL og publishable/anon-nøkkel fra Supabase > Project settings > API.
 const SUPABASE_URL = "https://xishtaqioetncnczznuv.supabase.co";
 const SUPABASE_KEY = "sb_publishable_uH-lmVlIlxiW-GQeXEH-3A_gIUEV_vW";
-const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+// Liten klient mot Supabase sitt REST-API (PostgREST), i stedet for hele
+// supabase-js fra CDN. Samme kjedbare form som før: db.from("x").select("*")
+// .eq("a", 1).order("b").then(({ data, error }) => …). Den kaster aldri:
+// nettverksfeil kommer tilbake som { data:null, error }, så appen virker offline.
+const db = (function(){
+  function Query(table){
+    this.table = table; this.method = "GET"; this.body = undefined;
+    this.params = []; this.orders = []; this.single = false; this.prefer = [];
+  }
+  Query.prototype.select = function(cols){ this.params.push(["select", cols || "*"]); return this; };
+  Query.prototype.eq = function(col, val){ this.params.push([col, "eq." + val]); return this; };
+  Query.prototype.order = function(col, opt){
+    this.orders.push(col + (opt && opt.ascending === false ? ".desc" : ".asc")); return this;
+  };
+  Query.prototype.limit = function(n){ this.params.push(["limit", n]); return this; };
+  Query.prototype.maybeSingle = function(){ this.single = true; return this; };
+  Query.prototype.insert = function(row){ this.method = "POST"; this.body = row; this.prefer.push("return=minimal"); return this; };
+  Query.prototype.upsert = function(row){
+    this.method = "POST"; this.body = row; this.prefer.push("resolution=merge-duplicates", "return=minimal"); return this;
+  };
+  Query.prototype.update = function(row){ this.method = "PATCH"; this.body = row; this.prefer.push("return=minimal"); return this; };
+  Query.prototype.delete = function(){ this.method = "DELETE"; this.prefer.push("return=minimal"); return this; };
+
+  Query.prototype.run = function(){
+    const qs = this.params.slice();
+    if(this.orders.length) qs.push(["order", this.orders.join(",")]);
+    const url = SUPABASE_URL + "/rest/v1/" + this.table +
+      (qs.length ? "?" + qs.map(p => encodeURIComponent(p[0]) + "=" + encodeURIComponent(p[1])).join("&") : "");
+    const headers = { apikey:SUPABASE_KEY, Authorization:"Bearer " + SUPABASE_KEY };
+    if(this.body !== undefined) headers["Content-Type"] = "application/json";
+    if(this.prefer.length) headers.Prefer = this.prefer.join(",");
+    const ctl = window.AbortController ? new AbortController() : null;
+    const timer = ctl && setTimeout(() => ctl.abort(), 15000);
+    const single = this.single;
+    return fetch(url, {
+      method: this.method, headers,
+      body: this.body === undefined ? undefined : JSON.stringify(this.body),
+      signal: ctl ? ctl.signal : undefined
+    }).then(res => res.text().then(txt => {
+      let json = null;
+      try{ json = txt ? JSON.parse(txt) : null; }catch(e){}
+      if(!res.ok) return { data:null, error:{ message:(json && json.message) || ("HTTP " + res.status), status:res.status } };
+      const data = single ? (Array.isArray(json) ? (json[0] || null) : json) : json;
+      return { data, error:null };
+    })).catch(err => ({ data:null, error:{ message: err && err.name === "AbortError" ? "Tidsavbrudd" : "Ingen nettforbindelse" } }))
+      .finally(() => { if(timer) clearTimeout(timer); });
+  };
+  Query.prototype.then = function(ok, fail){ return this.run().then(ok, fail); };
+
+  return { from: table => new Query(table) };
+})();
 </script>
 
 <script>
 (function(){
   "use strict";
 
-  // ---- Innlogging: familiemedlemmer hentes fra Firestore-samlingen "members" ----
-  // Hvert dokument: { name, pin (4 sifre), isAdmin, order }
+  // ---- Innlogging: familiemedlemmer hentes fra Supabase-tabellen "members" ----
+  // Hver rad: { id, name, pin (4 sifre), is_admin, member_order }
   const MEMBER_KEY = "ukeoppgaver.member.v1";
   const LEGACY_CLAIMED_KEY = "ukeoppgaver.legacyClaimed.v1";
 
@@ -889,7 +939,7 @@ const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
       memberGrid.appendChild(b);
     });
     if(!members.length){
-      memberGrid.innerHTML = '<div class="empty" style="grid-column:1/-1"><span class="big">👋</span>Ingen familiemedlemmer er satt opp ennå.<br>Legg dem til i Firestore-samlingen <b>members</b>.</div>';
+      memberGrid.innerHTML = '<div class="empty" style="grid-column:1/-1"><span class="big">👋</span>Ingen familiemedlemmer er satt opp ennå.<br>Legg dem til i Supabase-tabellen <b>members</b>.</div>';
     }
   }
 
@@ -1002,12 +1052,39 @@ const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
     enterApp(m);
   }
 
+  // Etter at admin har endret plan eller sats: dropp den lagrede kopien, så
+  // appen ikke først tegnes med den gamle planen og så lastes på nytt én gang til.
+  function reloadFresh(){
+    try{ localStorage.removeItem(CACHE_KEY); }catch(e){}
+    location.reload();
+  }
+
   window.logOut = function(){
     try{ localStorage.removeItem(MEMBER_KEY); }catch(e){}
     location.reload();
   };
 
+  // ---- Oppstart ----
+  // Familiemedlemmer, oppgaveplan og ukessats lagres lokalt etter hver henting.
+  // Da tegnes appen med en gang fra den lagrede kopien, og skyen hentes i
+  // bakgrunnen på én runde. Har planen endret seg siden sist, lastes appen på
+  // nytt én gang med den nye planen. Uten nett brukes bare den lagrede kopien.
+  const CACHE_KEY = "ukeoppgaver.cache.v1";
+  let plan = null;          // { tasks, ukesats }
+  let current = null;       // innlogget medlem
+
+  function readCache(){
+    try{
+      const c = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+      return (c && Array.isArray(c.members) && c.plan && Array.isArray(c.plan.tasks)) ? c : null;
+    }catch(e){ return null; }
+  }
+  function writeCache(c){
+    try{ localStorage.setItem(CACHE_KEY, JSON.stringify(c)); }catch(e){}
+  }
+
   function enterApp(m){
+    current = m;
     loginView.hidden = true;
     whoamiEl.hidden = false;
     document.getElementById("whoamiAvatar").textContent = initials(m.name);
@@ -1021,14 +1098,7 @@ const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
     document.getElementById("viewUke").hidden = !!m.isAdmin;
     document.getElementById("viewAdmin").hidden = !m.isAdmin;
 
-    Promise.all([
-      db.from("tasks").select("*").order("day").order("task_order"),
-      db.from("settings").select("*").eq("id", "global").maybeSingle()
-    ]).then(([tasksRes, settingsRes]) => {
-      const tasks = (tasksRes.data || []).map(r => ({ id:r.id, day:r.day, emoji:r.emoji, label:r.label, note:r.note, order:r.task_order }));
-      const ukesats = (settingsRes.data && settingsRes.data.ukesats) || 250;
-      startApp(m, tasks, ukesats);
-    });
+    startApp(m, plan.tasks, plan.ukesats);
   }
 
   whoamiEl.addEventListener("click", () => {
@@ -1037,20 +1107,58 @@ const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
   renderPinPad();
 
-  db.from("members").select("*").order("member_order").then(({ data, error }) => {
-    if(error){
-      memberGrid.innerHTML = '<div class="empty" style="grid-column:1/-1"><span class="big">⚠️</span>Klarte ikke å hente familiemedlemmer.<br>' + error.message + '</div>';
+  let saved = null;
+  try{ saved = JSON.parse(localStorage.getItem(MEMBER_KEY) || "null"); }catch(e){}
+
+  function enterSaved(){
+    if(!saved || current) return;
+    const m = members.find(x => x.id === saved.id);
+    if(m) enterApp(m);
+  }
+
+  const cached = readCache();
+  if(cached){
+    members = cached.members;
+    plan = cached.plan;
+    renderMemberGrid();
+    enterSaved();            // rett inn, uten å vente på nettet
+  }
+
+  Promise.all([
+    db.from("members").select("*").order("member_order"),
+    db.from("tasks").select("*").order("day").order("task_order"),
+    db.from("settings").select("*").eq("id", "global").maybeSingle()
+  ]).then(([membersRes, tasksRes, settingsRes]) => {
+    if(membersRes.error || tasksRes.error){
+      if(!cached){
+        const err = membersRes.error || tasksRes.error;
+        memberGrid.innerHTML = '<div class="empty" style="grid-column:1/-1"><span class="big">⚠️</span>Klarte ikke å hente familiemedlemmer.<br>' + esc(err.message) + '</div>';
+      }
+      return;   // offline: den lagrede kopien gjelder
+    }
+
+    const freshMembers = (membersRes.data || []).map(r => ({ id:r.id, name:r.name, pin:r.pin, isAdmin:!!r.is_admin, order:r.member_order }));
+    const freshPlan = {
+      tasks: (tasksRes.data || []).map(r => ({ id:r.id, day:r.day, emoji:r.emoji, label:r.label, note:r.note, order:r.task_order })),
+      ukesats: (settingsRes.data && typeof settingsRes.data.ukesats === "number") ? settingsRes.data.ukesats
+             : (cached ? cached.plan.ukesats : 250)
+    };
+    writeCache({ members:freshMembers, plan:freshPlan });
+
+    if(!current){
+      members = freshMembers;
+      plan = freshPlan;
+      renderMemberGrid();
+      enterSaved();
       return;
     }
-    members = (data || []).map(r => ({ id:r.id, name:r.name, pin:r.pin, isAdmin:!!r.is_admin, order:r.member_order }));
-    renderMemberGrid();
 
-    let saved = null;
-    try{ saved = JSON.parse(localStorage.getItem(MEMBER_KEY) || "null"); }catch(e){}
-    if(saved){
-      const m = members.find(x => x.id === saved.id);
-      if(m) enterApp(m);
-    }
+    // Appen kjører allerede på den lagrede kopien: sjekk om noe er endret.
+    const me = freshMembers.find(x => x.id === current.id);
+    if(!me){ logOut(); return; }                       // medlemmet er fjernet
+    members.splice(0, members.length, ...freshMembers);  // admin ser alltid ferske navn
+    const planChanged = JSON.stringify(freshPlan) !== JSON.stringify(plan);
+    if(planChanged || me.isAdmin !== current.isAdmin) location.reload();
   });
 
   // Offline-støtte: appen starter uten nett etter første besøk (kjøres uavhengig av innlogging)
@@ -1930,7 +2038,7 @@ const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
           label: row.querySelector(".t-label").value.trim() || "Oppgave",
           note: noteRow.value.trim(),
           task_order: t.order || 0
-        }).then(() => location.reload());
+        }).then(() => reloadFresh());
       }
       row.querySelector(".t-day").addEventListener("change", saveTask);
       row.querySelector(".t-emoji").addEventListener("blur", saveTask);
@@ -1938,7 +2046,7 @@ const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
       noteRow.addEventListener("blur", saveTask);
       row.querySelector(".t-del").addEventListener("click", () => {
         if(!confirm('Slette "' + t.label + '"?')) return;
-        db.from("tasks").delete().eq("id", t.id).then(() => location.reload());
+        db.from("tasks").delete().eq("id", t.id).then(() => reloadFresh());
       });
       return wrap;
     }
@@ -2246,11 +2354,11 @@ const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
   document.getElementById("adminAddTask").addEventListener("click", () => {
     const id = "oppgave-" + Date.now();
     db.from("tasks").upsert({ id, day:0, emoji:"✅", label:"Ny oppgave", note:"", task_order: TASKS.length })
-      .then(() => location.reload());
+      .then(() => reloadFresh());
   });
   document.getElementById("adminSaveUkesats").addEventListener("click", () => {
     const val = Math.max(0, Number(document.getElementById("adminUkesats").value) || 0);
-    db.from("settings").upsert({ id:"global", ukesats:val }).then(() => location.reload());
+    db.from("settings").upsert({ id:"global", ukesats:val }).then(() => reloadFresh());
   });
 
   // ---- Ekstraoppgaver: barnets side ----
